@@ -34,20 +34,61 @@ jobs:
           # copy of it is asked first, then Central itself, then the copy again.
           copy=https://maven-central.storage-download.googleapis.com/maven2/
           echo "<settings><mirrors><mirror><id>central</id><mirrorOf>central</mirrorOf><url>$copy</url></mirror></mirrors></settings>" > "$RUNNER_TEMP/copy.xml"
-          scan() {
-            mvn -B -ntp "$@" $agent verify $jacoco:report \
-              org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
-              -Dmaven.test.failure.ignore=true \
-              -Dsonar.host.url=https://sonarcloud.io \
-              -Dsonar.coverage.jacoco.xmlReportPaths="$GITHUB_WORKSPACE/**/jacoco.xml" \
-              -Dsonar.organization=prashant-thakur77 \
-              -Dsonar.projectKey=prashant-thakur77_${{ github.repository_owner }}_${{ github.event.repository.name }} \
-              2>&1 | tee "$RUNNER_TEMP/scan.log"
+          # Runs Maven; a failed download, or a service that answers 429 or 5xx, is tried again twice.
+          patient() {
+            for wait in 20 90 0; do
+              if [ "$wait" = 90 ]; then from=; else from="-s $RUNNER_TEMP/copy.xml"; fi
+              mvn -B -ntp $from "$@" 2>&1 | tee "$RUNNER_TEMP/scan.log" && return 0
+              grep -qE 'Could not transfer artifact|Too Many Requests|(status|HTTP) code:? (429|5[0-9][0-9])' "$RUNNER_TEMP/scan.log" || return 1
+              [ "$wait" = 0 ] || sleep "$wait"
+            done
+            return 1
           }
-          # A failed download, or a service that answers 429 or 5xx, is tried again twice; anything else is final.
-          for wait in 20 90 0; do
-            if [ "$wait" = 90 ]; then scan && exit 0; else scan -s "$RUNNER_TEMP/copy.xml" && exit 0; fi
-            grep -qE 'Could not transfer artifact|Too Many Requests|(status|HTTP) code:? (429|5[0-9][0-9])' "$RUNNER_TEMP/scan.log" || exit 1
-            [ "$wait" = 0 ] || sleep "$wait"
-          done
-          exit 1
+          tests="$agent install $jacoco:report -Dmaven.test.failure.ignore=true"
+          # A project that is still on Java 8 may not build on 17 at all. Then it is built and tested on 8, and only
+          # the analysis runs on 17. Code for Java 17 does not compile on 8, so a migration cannot pass this way.
+          if ! patient $tests; then
+            [ -n "${JAVA_HOME_8_X64:-}" ] || exit 1
+            export SCAN_JAVA="$JAVA_HOME_8_X64"
+            JAVA_HOME="$SCAN_JAVA" patient $tests || exit 1
+          fi
+          # A project that sets its own argLine drops the agent: its tests pass and the coverage reads 0. The tests
+          # of such modules run once more, with the agent given to every Java process through the environment.
+          again=
+          lost=()
+          while IFS= read -r -d '' reports; do
+            m="${reports%/target/surefire-reports}"
+            grep -qE '<testsuite [^>]*tests="[1-9]' "$reports"/TEST-*.xml 2> /dev/null || continue
+            [ -n "$(find "$m/target" -name '*.exec' -size +0c -print -quit)" ] || lost+=("$m")
+          done < <(find . -path '*/target/surefire-reports' -type d -print0)
+          if [ "${#lost[@]}" -gt 0 ] &&
+            patient -q -N org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+              -Dartifact=org.jacoco:org.jacoco.agent:0.8.13:jar:runtime -DoutputDirectory="$RUNNER_TEMP"; then
+            echo "No coverage was measured in: ${lost[*]}. Their tests run again with the agent in the environment."
+            mkdir -p "$PWD/target"
+            JAVA_HOME="${SCAN_JAVA:-$JAVA_HOME}" \
+              JAVA_TOOL_OPTIONS="-javaagent:$RUNNER_TEMP/org.jacoco.agent-0.8.13-runtime.jar=destfile=$PWD/target/again.exec,append=true" \
+              mvn -B -ntp -pl "$(IFS=,; echo "${lost[*]}")" surefire:test -Dmaven.test.failure.ignore=true && again=yes
+          fi
+          # The tests of one module may run the code of another. JaCoCo's report goal sees one module only, so in
+          # a project of several modules each report is made again from the test runs of all modules.
+          if { [ -n "$again" ] || [ "$(git ls-files '*pom.xml' | wc -l)" -gt 1 ]; } &&
+            patient -q -N org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy \
+              -Dartifact=org.jacoco:org.jacoco.cli:0.8.13:jar:nodeps -DoutputDirectory="$RUNNER_TEMP"; then
+            mapfile -d '' -t runs < <(find "$PWD" -path '*/target/*' -name '*.exec' -size +0c -print0)
+            mapfile -d '' -t classes < <(find "$PWD" -path '*/target/classes' -type d -print0)
+            for c in "${classes[@]}"; do
+              m="${c%/target/classes}"
+              [ "${#runs[@]}" -gt 0 ] && [ -d "$m/src/main/java" ] || continue
+              if java -jar "$RUNNER_TEMP/org.jacoco.cli-0.8.13-nodeps.jar" report "${runs[@]}" \
+                --classfiles "$c" --sourcefiles "$m/src/main/java" --xml "$RUNNER_TEMP/across.xml" > /dev/null; then
+                find "$m/target" -name jacoco.xml -delete
+                mkdir -p "$m/target/across" && mv "$RUNNER_TEMP/across.xml" "$m/target/across/jacoco.xml"
+              fi
+            done
+          fi
+          patient org.sonarsource.scanner.maven:sonar-maven-plugin:sonar \
+            -Dsonar.host.url=https://sonarcloud.io \
+            -Dsonar.coverage.jacoco.xmlReportPaths="$GITHUB_WORKSPACE/**/jacoco.xml" \
+            -Dsonar.organization=prashant-thakur77 \
+            -Dsonar.projectKey=prashant-thakur77_${{ github.repository_owner }}_${{ github.event.repository.name }}
